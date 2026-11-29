@@ -28,11 +28,17 @@ MMF_HEADER_CHUNK = 0x2223
 MMF_PRODUCTS = {0: "Multimedia Fusion 1.0", 1: "Multimedia Fusion 1.5"}
 
 KLIK96_OPTIONS = 0x100        # u16 at this offset of the .gam / .cca
+KLIK96_WINDOW_SIZE = 0xF8     # u16 width, u16 height, just before it
+MMF_WINDOW_SIZE = 0x08        # u16 width, u16 height in the unpacked header
 KLIK96_VERSION = 0x0207
 KLIK96_PRODUCTS = {b"GAME": "Click & Create / MMF Express",
                    b"PAME": "Click & Create / MMF Express",
                    b"GAPP": "The Games Factory", b"PAPP": "The Games Factory"}
 KLIK96_EXTENSIONS = (".gam", ".cca")
+
+KLIK96_NAME = 0x06            # char[78], NUL-terminated
+KLIK96_NAME_SIZE = 78
+MMF_NAME_CHUNK = 0x2224       # the application's name
 
 MAX_HEADER = 0x10000          # the real header is under 100 bytes
 
@@ -186,6 +192,71 @@ class Game:
             return struct.unpack_from("<H", self.data, KLIK96_OPTIONS)[0]
         return struct.unpack_from("<I", self.header, 0)[0]
 
+    @property
+    def size(self) -> tuple[int, int] | None:
+        """The game window's width and height, or None if unreadable."""
+        if self.kind == "klik96":
+            source, at = self.data, KLIK96_WINDOW_SIZE
+        else:
+            source, at = self.header, MMF_WINDOW_SIZE
+        if len(source) < at + 4:
+            return None
+        width, height = struct.unpack_from("<HH", source, at)
+        if not (16 <= width <= 4096 and 16 <= height <= 4096):
+            return None
+        return width, height
+
+    @property
+    def title(self) -> str:
+        """The game's own name, as its window shows it ("" if unknown)."""
+        if self.kind == "klik96":
+            raw = self.data[KLIK96_NAME:KLIK96_NAME + KLIK96_NAME_SIZE]
+        else:
+            raw = self._mmf_chunk(MMF_NAME_CHUNK) or b""
+        return raw.split(b"\0")[0].decode("cp1252", "replace").strip()
+
+    def _mmf_chunk(self, wanted: int) -> bytes | None:
+        """An MMF chunk after the header, unpacked, or None."""
+        at = self.chunk
+        for _ in range(64):
+            if at + 8 > len(self.data):
+                return None
+            ident, flags, size = struct.unpack_from("<HHI", self.data, at)
+            if ident == 0x7F7F:
+                return None
+            if ident == wanted:
+                payload = self.data[at + 8:at + 8 + size]
+                if flags == 0:
+                    return payload
+                if flags == 1 and len(payload) >= 4:
+                    try:
+                        return inflate(payload[4:])
+                    except (NotAGame, IndexError, KeyError):
+                        return None
+                return None
+            at += 8 + size
+        return None
+
+
+def _is_16_bit(path: str | None) -> bool:
+    """A 16-bit (NE) program, which 64-bit Windows can't run."""
+    if not path:
+        return False
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(0x40)
+            if head[:2] != b"MZ" or len(head) < 0x40:
+                return False
+            handle.seek(struct.unpack_from("<I", head, 0x3C)[0])
+            return handle.read(2) == b"NE"
+    except (OSError, struct.error):
+        return False
+
+
+def _windows_is_64_bit() -> bool:
+    return os.environ.get("PROCESSOR_ARCHITECTURE", "").endswith("64") or \
+        "PROCESSOR_ARCHITEW6432" in os.environ
+
 
 def _find_package(data: bytes) -> int:
     """Offset of the MMF package: a PAME/PAMU tag followed by the header."""
@@ -236,6 +307,11 @@ def parse_klik96(data: bytes, path: str, exe: str | None) -> Game:
         raise NotAGame("Klik & Play games aren't supported yet.")
     if version != KLIK96_VERSION:
         raise NotAGame("This game file is a version KlikFix doesn't know.")
+    if _is_16_bit(exe) and _windows_is_64_bit():
+        raise NotAGame("This game uses an old 16-bit runtime, which 64-bit "
+                       "Windows can't run at all, so KlikFix can't help "
+                       "with it.  It may run in an emulator such as DOSBox "
+                       "with Windows 3.1, or in a 32-bit Windows.")
     return Game("klik96", path, exe, data, KLIK96_PRODUCTS[data[:4]])
 
 
@@ -268,15 +344,21 @@ def parse(data: bytes, path: str = "", exe: str | None = None) -> Game:
                 chunk_flags, chunk_size, header)
 
 
-def with_flags(game: Game, flags: int) -> bytes:
-    """The options file's bytes with new flags."""
+def with_flags(game: Game, flags: int,
+               size: tuple[int, int] | None = None) -> bytes:
+    """The options file's bytes with new flags (and, for MMF, window size)."""
     if game.kind == "klik96":
-        at = KLIK96_OPTIONS
-        return (game.data[:at] + struct.pack("<H", flags & 0xFFFF)
-                + game.data[at + 2:])
+        data = bytearray(game.data)
+        struct.pack_into("<H", data, KLIK96_OPTIONS, flags & 0xFFFF)
+        if size is not None:
+            struct.pack_into("<HH", data, KLIK96_WINDOW_SIZE, *size)
+        return bytes(data)
     # MMF: rewrite the header chunk as a stored block. Later chunks shift by
     # a few bytes, which the runtime accepts.
     header = struct.pack("<I", flags) + game.header[4:]
+    if size is not None:
+        at = MMF_WINDOW_SIZE
+        header = header[:at] + struct.pack("<HH", *size) + header[at + 4:]
     if game.chunk_flags == 0:
         payload = header
     else:
@@ -337,6 +419,120 @@ def apply_options(flags: int, options: dict) -> int:
     return flags
 
 
+# -- Scaling -------------------------------------------------------------
+# The runtime's own "resize display to fill the window" option stretches the
+# game with plain Windows drawing, which copies whole pixels exactly when the
+# window is a whole multiple of the game's size. KlikFix keeps the game in a
+# window, turns that option on and sizes the window; nothing else is needed.
+
+def scaled_flags(flags: int) -> int:
+    """Windowed, stretched, and no switching to full screen."""
+    return apply_options(flags, {"fullscreen": False, "resolution": False,
+                                 "stretch": True, "switch": False})
+
+
+def max_scale(size: tuple[int, int], area: tuple[int, int]) -> int:
+    """The largest whole scale whose window fits ``area`` (with borders)."""
+    width, height = size
+    return max(1, min((area[0] - 16) // width, (area[1] - 60) // height))
+
+
+# -- The 1996 runtime's checks --------------------------------------------
+# A Games Factory / Click & Create runtime can carry two checks, both the
+# same 16-bit sum (add each byte, then rotate left one bit), read from a
+# TGF runtime's routines at 0x413f60, 0x413e50 and 0x41437c:
+#
+# - DATA: the word after DATA_MARKER sums the data file's first bytes. A
+#   mismatch: "This game has been modified since it was saved..."
+# - RUNTIME: the word after RUNTIME_MARKER sums the .exe itself (that word
+#   zeroed) up to a stored length. A mismatch shows the freeware notice and
+#   quits. Rewriting the first check changes the .exe, so this follows it.
+#
+# Over the corpus the first matches 209 of 209 games and the second 77 of 84
+# 32-bit runtimes by the stored length; the others sum the whole file or are
+# 16-bit. KlikFix only rewrites a check it has just reproduced.
+
+DATA_MARKER = bytes((0x77, 0x77, 0x78, 0x89, 0x45, 0x56))
+RUNTIME_MARKER = bytes((0x77, 0x77, 0x16, 0x52, 0x49, 0x58))
+RUNTIME_LENGTH_AT = 0xE6   # from DATA_MARKER: the summed length (a u32)
+
+
+def _rotsum(data) -> int:
+    total = 0
+    for byte in data:
+        total = (total + byte) & 0xFFFF
+        total = ((total << 1) | (total >> 15)) & 0xFFFF
+    return total
+
+
+def klik96_checksum(data: bytes) -> int:
+    """The data file check."""
+    levels = min(struct.unpack_from("<H", data, 0x15C)[0], 32)
+    block = bytearray(data[:0x166 + 4 * levels])
+    block[0xF4:0xF6] = bytes(2)              # the save counter isn't covered
+    options = struct.unpack_from("<H", block, KLIK96_OPTIONS)[0] & 0x1FFF
+    struct.pack_into("<H", block, KLIK96_OPTIONS, options)
+    return _rotsum(block[2:])
+
+
+def _runtime_length(runtime: bytes) -> int | None:
+    """How much of the .exe its own check covers: the length it stores, or
+    the whole file, whichever reproduces the stored sum."""
+    at = runtime.find(RUNTIME_MARKER) + len(RUNTIME_MARKER)
+    stored = struct.unpack_from("<H", runtime, at)[0]
+    blank = bytearray(runtime)
+    blank[at:at + 2] = bytes(2)
+    candidates = [len(runtime)]
+    data_at = runtime.find(DATA_MARKER)
+    if data_at >= 0 and data_at + RUNTIME_LENGTH_AT + 4 <= len(runtime):
+        candidates.insert(0, struct.unpack_from(
+            "<I", runtime, data_at + RUNTIME_LENGTH_AT)[0])
+    for length in candidates:
+        if 0 < length <= len(runtime) and _rotsum(blank[:length]) == stored:
+            return length
+    return None
+
+
+def _runtime(game: Game) -> bytes | None:
+    if game.kind != "klik96" or not game.exe:
+        return None
+    try:
+        with open(game.exe, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def locked(game: Game) -> bool:
+    """True when KlikFix can't change the game without it refusing to run."""
+    runtime = _runtime(game)
+    if runtime is None or DATA_MARKER not in runtime:
+        return False
+    at = runtime.find(DATA_MARKER) + len(DATA_MARKER)
+    if struct.unpack_from("<H", runtime, at)[0] != klik96_checksum(game.data):
+        return True
+    return RUNTIME_MARKER in runtime and _runtime_length(runtime) is None
+
+
+def runtime_for(game: Game, data: bytes) -> bytes | None:
+    """The game's .exe with its checks updated for ``data``, or None when
+    the runtime has no check (and needs no change)."""
+    runtime = _runtime(game)
+    if runtime is None or DATA_MARKER not in runtime:
+        return None
+    if locked(game):
+        raise ValueError("This game's checks can't be updated.")
+    length = _runtime_length(runtime) if RUNTIME_MARKER in runtime else None
+    patched = bytearray(runtime)
+    at = runtime.find(DATA_MARKER) + len(DATA_MARKER)
+    struct.pack_into("<H", patched, at, klik96_checksum(data))
+    if length is not None:
+        at = runtime.find(RUNTIME_MARKER) + len(RUNTIME_MARKER)
+        patched[at:at + 2] = bytes(2)
+        struct.pack_into("<H", patched, at, _rotsum(patched[:length]))
+    return bytes(patched)
+
+
 if __name__ == "__main__":
     import sys
     for name in sys.argv[1:]:
@@ -345,5 +541,8 @@ if __name__ == "__main__":
         except (OSError, NotAGame) as error:
             print(f"{name}: {error}")
             continue
-        print(f"{os.path.basename(name)} ({game.product_name}): "
-              f"{read_options(game.flags)}")
+        width, height = game.size or (0, 0)
+        print(f"{os.path.basename(name)}: {game.title or '(no name)'} -- "
+              f"{game.product_name}, {width} x {height}"
+              f"{', locked' if locked(game) else ''}\n"
+              f"  {read_options(game.flags)}")
